@@ -1,23 +1,36 @@
 """
-llm_client.py  (REVISED for local Hugging Face checkpoint, not Ollama)
+llm_client.py  (HPC version -- multi-GPU, Llama-3.3-70B-Instruct)
 
-Loads Llama-3.1-8B-Instruct directly from your local
-models/Llama-3.1-8B-Instruct/ folder, using the `transformers` library
-with Apple Silicon's MPS (Metal) backend for GPU acceleration.
+Loads Llama-3.3-70B-Instruct from your local models/Llama-3.3-70B-Instruct/
+folder, using the `transformers` library with `accelerate`-managed
+multi-GPU sharding (device_map="auto"). This is NOT the MacBook/MPS
+version -- there is no single-GPU fallback here; this assumes you're
+running on an HPC node with multiple CUDA GPUs visible.
 
-Prerequisites (run once, in your venv):
+Prerequisites (run once, in your HPC venv/module environment):
     pip install torch transformers accelerate sentencepiece protobuf
 
-Memory note: this model needs ~16GB just for weights at bf16 precision.
-On a 24GB unified-memory Mac, that leaves a narrow margin. Watch Activity
-Monitor's memory pressure while running the pilot. If you see swapping
-(yellow/red memory pressure, or things slowing to a crawl), lower
-BATCH_SIZE to 1 before doing anything else.
+Memory note: at bf16, a 70B-parameter model needs roughly 140GB just for
+weights, before activations/KV-cache. `device_map="auto"` (via accelerate)
+will shard the model's layers across all CUDA devices torch can see on
+the node. Check `nvidia-smi` / your scheduler's GPU allocation to confirm
+you have enough total VRAM across the GPUs assigned to your job before
+running anything beyond --pilot.
 
-Parallelism note: with a single in-process model, real throughput comes
-from BATCHING multiple prompts into one generate() call, not from
-Python-level concurrency (threads won't help -- GPU work from the same
-model serializes regardless). BATCH_SIZE below controls this.
+Sampling note: this study intentionally uses sampling (do_sample=True),
+not greedy decoding, because part of what's being measured is the model's
+run-to-run variability across REPEATS_PER_REPHRASING repeats of the same
+prompt (see prompts.py). A fixed global seed is set once, at the start of
+the whole experiment (see run_experiment.py's `main()`), so the overall
+run is reproducible end-to-end -- but individual repeats of the same
+prompt will still differ from each other, since the RNG advances between
+calls.
+
+Parallelism note: with a single sharded model, real throughput comes from
+BATCHING multiple prompts into one generate() call, not from Python-level
+concurrency. BATCH_SIZE below controls this -- tune it up from the
+conservative default once you've confirmed memory headroom on your
+allocated GPUs.
 """
 
 from __future__ import annotations
@@ -28,20 +41,20 @@ from typing import Sequence
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-MODEL_PATH = "models/Llama-3.1-8B-Instruct"
-BATCH_SIZE = 2          # start conservative given 24GB unified memory
-MAX_NEW_TOKENS = 400     # enough for CoT/TREACC-style reasoning + final answer line
+MODEL_PATH = "models/Llama-3.3-70B-Instruct"
+BATCH_SIZE = 4            # conservative starting point -- raise once you've
+                            # confirmed headroom on your allocated GPUs
+MAX_NEW_TOKENS = 600       # longer than the 8B/Ollama version: the 6-section
+                            # frameworks (TREACC, CREAC) need more room for
+                            # CoT-style reasoning + final answer line
+
+# Sampling parameters (see "Sampling note" above -- this study wants
+# genuine run-to-run variability, not deterministic greedy output).
+TEMPERATURE = 0.7
+TOP_P = 0.9
 
 _model = None
 _tokenizer = None
-_device = None
-
-
-def _get_device() -> torch.device:
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    print("[WARNING] MPS not available -- falling back to CPU. This will be very slow.")
-    return torch.device("cpu")
 
 
 def _load_model():
@@ -49,13 +62,21 @@ def _load_model():
     Lazily loads the model + tokenizer on first use (module-level singleton,
     so this only happens once per Python process, not once per call).
     """
-    global _model, _tokenizer, _device
+    global _model, _tokenizer
 
     if _model is not None:
         return
 
-    print(f"Loading model from {MODEL_PATH} ... (this can take a minute or two)")
-    _device = _get_device()
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "No CUDA GPUs visible to torch. This client is for HPC "
+            "multi-GPU nodes -- check your job's GPU allocation / module "
+            "load / CUDA_VISIBLE_DEVICES."
+        )
+
+    n_gpus = torch.cuda.device_count()
+    print(f"Loading model from {MODEL_PATH} across {n_gpus} visible GPU(s) "
+          f"... (this can take several minutes for a 70B checkpoint)")
 
     _tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
     if _tokenizer.pad_token is None:
@@ -65,16 +86,18 @@ def _load_model():
     _model = AutoModelForCausalLM.from_pretrained(
         MODEL_PATH,
         torch_dtype=torch.bfloat16,
+        device_map="auto",       # accelerate shards layers across all visible GPUs
+        attn_implementation="sdpa",  # built into recent transformers, no extra
+                                      # dependency; faster/lighter than "eager"
     )
-    _model.to(_device)
     _model.eval()
 
-    print(f"Model loaded on device: {_device}")
+    print(f"Model loaded. Device map spans: {sorted(set(_model.hf_device_map.values()))}")
 
 
 def _wrap_chat_template(user_content: str) -> str:
     """
-    Llama-3.1-Instruct expects chat-formatted input, not raw text.
+    Llama-3.3-Instruct expects chat-formatted input, not raw text.
     This wraps a plain instruction string into that format.
     """
     messages = [{"role": "user", "content": user_content}]
@@ -87,26 +110,31 @@ def generate_batch(prompts: list[str]) -> list[str]:
     """
     Runs a batch of prompts through the model in a single forward pass.
     Returns a list of raw text responses, same order as input prompts.
+    Uses sampling (see TEMPERATURE / TOP_P above), not greedy decoding.
     """
     _load_model()
 
     chat_prompts = [_wrap_chat_template(p) for p in prompts]
 
+    # With device_map="auto" across multiple GPUs, inputs should be placed
+    # on the device holding the model's first layer (model.device gives
+    # that), and accelerate's hooks handle moving activations across
+    # devices internally as they flow through the sharded layers.
     inputs = _tokenizer(
         chat_prompts,
         return_tensors="pt",
         padding=True,
         truncation=True,
         max_length=4096,
-    ).to(_device)
+    ).to(_model.device)
 
     with torch.no_grad():
         output_ids = _model.generate(
             **inputs,
             max_new_tokens=MAX_NEW_TOKENS,
-            do_sample=False,          # greedy decoding -- deterministic, matches
-                                       # temperature=0 convention used throughout
-                                       # the papers this study is built on
+            do_sample=True,
+            temperature=TEMPERATURE,
+            top_p=TOP_P,
             pad_token_id=_tokenizer.pad_token_id,
         )
 
@@ -123,7 +151,7 @@ class GenerationError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# Answer parsing (unchanged from the Ollama version -- model-agnostic)
+# Answer parsing (unchanged -- model-agnostic)
 # ---------------------------------------------------------------------------
 
 UNPARSEABLE = "__UNPARSEABLE__"

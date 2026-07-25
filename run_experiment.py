@@ -1,32 +1,38 @@
 """
 run_experiment.py
 
-Runs all 8 prompting strategies across all tasks in manifest.csv, using a
-local Ollama model. Results are checkpointed per (strategy, task) pair so
-the whole run can be safely stopped and resumed across multiple sessions.
+Runs all 13 prompting strategies -- each with N_REPHRASINGS wording
+variants, each repeated REPEATS_PER_REPHRASING times with sampling
+enabled -- across all tasks in manifest.csv, using a local (HPC-hosted)
+Llama-3.3-70B-Instruct checkpoint. Results are checkpointed per
+(strategy, task, rephrasing_id, repeat_id, row_id) so the whole run can
+be safely stopped and resumed across multiple sessions/HPC job slots.
 
 USAGE
 -----
-Pilot run (fast sanity check -- 5 rows per task, all strategies):
+Pilot run (fast sanity check -- 5 rows per task, all strategies, all
+rephrasings/repeats):
     python run_experiment.py --pilot
 
-Full run (resumable -- safe to Ctrl+C and re-run later):
+Full run (resumable -- safe to scancel/Ctrl+C and re-run later):
     python run_experiment.py
 
-Full run, only specific strategies (useful for running two terminals
-side by side to squeeze a bit more throughput out of Ollama's queue):
-    python run_experiment.py --strategies zero_shot few_shot cot
+Full run, only specific strategies (useful for splitting work across
+multiple HPC job submissions):
+    python run_experiment.py --strategies zero_shot few_shot_3 cot
 
 Full run, only specific tasks:
     python run_experiment.py --tasks abercrombie hearsay
 
 BEFORE RUNNING:
-    - legalbench_csv/, manifest.csv, and models/Llama-3.1-8B-Instruct/
-      must already exist in this directory.
+    - legalbench_csv/, manifest.csv, and models/Llama-3.3-70B-Instruct/
+      must already exist in this directory (on HPC-mounted storage --
+      70B checkpoints are large, confirm scratch/project space quota).
     - pip install torch transformers accelerate sentencepiece protobuf
-    - Run --pilot first. The model load itself takes a minute or two
-      the first time; watch Activity Monitor's memory pressure during
-      the pilot and lower llm_client.BATCH_SIZE if you see swapping.
+    - Confirm your job has multiple GPUs allocated with combined VRAM
+      well above the ~140GB bf16 weight footprint before running
+      anything beyond --pilot.
+    - Run --pilot first.
 """
 
 from __future__ import annotations
@@ -36,6 +42,7 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+import torch
 
 import prompts
 import llm_client
@@ -45,11 +52,13 @@ MANIFEST_PATH = Path("manifest.csv")
 RESULTS_DIR = Path("results")
 
 SAMPLE_CAP = 1500           # agreed stopping point per task
-FEW_SHOT_K = 3               # number of examples used for the few_shot strategy
 RANDOM_SEED = 42
 
 METADATA_COLUMNS = {"legalbench_task", "split", "index"}
 LABEL_COLUMN_CANDIDATES = ["answer", "label"]
+
+N_REPHRASINGS = prompts.N_REPHRASINGS
+REPEATS_PER_REPHRASING = prompts.REPEATS_PER_REPHRASING
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +130,7 @@ def get_input_columns(df: pd.DataFrame, label_col: str) -> list[str]:
 def sample_few_shot_examples(
     train_df: pd.DataFrame, label_col: str, input_cols: list[str], k: int
 ) -> list[dict]:
-    if train_df.empty:
+    if train_df.empty or k == 0:
         return []
     n = min(k, len(train_df))
     sampled = train_df.sample(n=n, random_state=RANDOM_SEED)
@@ -133,22 +142,41 @@ def sample_few_shot_examples(
 # ---------------------------------------------------------------------------
 # Checkpointing
 # ---------------------------------------------------------------------------
+# Results schema now has two extra dimensions vs. the original single
+# (strategy, task) design: rephrasing_id (which wording variant) and
+# repeat_id (which of the REPEATS_PER_REPHRASING sampled generations).
+# A "completed" unit of work is therefore the tuple
+# (row_id, rephrasing_id, repeat_id) within a given (strategy, task) file.
+
+RESULT_COLUMNS = [
+    "row_id", "rephrasing_id", "repeat_id",
+    "true_label", "predicted_label", "correct", "raw_output",
+]
+
 
 def results_path(strategy: str, task: str) -> Path:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     return RESULTS_DIR / f"{strategy}__{task}.csv"
 
 
-def load_completed_row_ids(path: Path) -> set[int]:
+def load_completed_units(path: Path) -> set[tuple[int, int, int]]:
     if not path.exists():
         return set()
     existing = pd.read_csv(path)
-    return set(existing["row_id"].tolist())
+    return set(
+        zip(
+            existing["row_id"].tolist(),
+            existing["rephrasing_id"].tolist(),
+            existing["repeat_id"].tolist(),
+        )
+    )
 
 
-def append_result_row(path: Path, row: dict) -> None:
+def append_result_rows(path: Path, rows: list[dict]) -> None:
     write_header = not path.exists()
-    pd.DataFrame([row]).to_csv(path, mode="a", header=write_header, index=False)
+    pd.DataFrame(rows, columns=RESULT_COLUMNS).to_csv(
+        path, mode="a", header=write_header, index=False
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -166,70 +194,81 @@ def run_task_strategy(
     pilot: bool,
 ) -> None:
     path = results_path(strategy, task_name)
-    completed = load_completed_row_ids(path)
+    completed = load_completed_units(path)
 
     rows_to_run = test_df.iloc[:5] if pilot else test_df
-    rows_to_run = rows_to_run[~rows_to_run.index.isin(completed)]
 
-    few_shot_examples = []
-    if strategy == "few_shot":
-        few_shot_examples = sample_few_shot_examples(
-            train_df, label_col, input_cols, FEW_SHOT_K
-        )
-
-    total_remaining = len(rows_to_run)
-    if total_remaining == 0:
-        print("    ...already complete, skipping")
+    few_shot_k = prompts.FEW_SHOT_K.get(strategy, 0)
+    few_shot_examples = sample_few_shot_examples(
+        train_df, label_col, input_cols, few_shot_k
+    )
+    if few_shot_k > 0 and not few_shot_examples:
+        print(f"    [WARN] strategy '{strategy}' needs {few_shot_k} few-shot "
+              f"examples but none are available for '{task_name}' -- skipping")
         return
 
-    done_count = 0
     batch_size = llm_client.BATCH_SIZE
 
-    # Process in batches for real throughput on the local GPU (see
-    # llm_client.py docstring -- this is where the actual "parallelism"
-    # comes from, not from Python-level concurrency).
-    for batch_start in range(0, total_remaining, batch_size):
-        batch_df = rows_to_run.iloc[batch_start : batch_start + batch_size]
+    for rephrasing_id in range(N_REPHRASINGS):
+        for repeat_id in range(REPEATS_PER_REPHRASING):
+            # Which rows still need this exact (rephrasing, repeat) unit?
+            pending = [
+                idx for idx in rows_to_run.index
+                if (idx, rephrasing_id, repeat_id) not in completed
+            ]
+            if not pending:
+                continue
 
-        batch_row_ids = batch_df.index.tolist()
-        batch_true_labels = [str(row[label_col]) for _, row in batch_df.iterrows()]
-        batch_prompts = []
+            pending_df = rows_to_run.loc[pending]
+            total_remaining = len(pending_df)
+            done_count = 0
 
-        for _, row in batch_df.iterrows():
-            fields = {col: row[col] for col in input_cols}
-            prompt_text = prompts.build_prompt(
-                strategy,
-                fields=fields,
-                valid_labels=valid_labels,
-                few_shot_examples=few_shot_examples,
-                label_col=label_col,
-            )
-            batch_prompts.append(prompt_text)
+            for batch_start in range(0, total_remaining, batch_size):
+                batch_df = pending_df.iloc[batch_start : batch_start + batch_size]
 
-        try:
-            raw_outputs = llm_client.generate_batch(batch_prompts)
-        except Exception as error:  # noqa: BLE001
-            print(f"    [ERROR] batch starting at row {batch_row_ids[0]}: {error}")
-            continue
+                batch_row_ids = batch_df.index.tolist()
+                batch_true_labels = [str(row[label_col]) for _, row in batch_df.iterrows()]
+                batch_prompts = []
 
-        for row_id, true_label, raw_output in zip(
-            batch_row_ids, batch_true_labels, raw_outputs
-        ):
-            predicted_label = llm_client.extract_label(raw_output, valid_labels)
-            append_result_row(
-                path,
-                {
-                    "row_id": row_id,
-                    "true_label": true_label,
-                    "predicted_label": predicted_label,
-                    "correct": predicted_label == true_label,
-                    "raw_output": raw_output.replace("\n", " ").strip(),
-                },
-            )
+                for _, row in batch_df.iterrows():
+                    fields = {col: row[col] for col in input_cols}
+                    prompt_text = prompts.build_prompt(
+                        strategy,
+                        rephrasing_id=rephrasing_id,
+                        fields=fields,
+                        valid_labels=valid_labels,
+                        few_shot_examples=few_shot_examples,
+                        label_col=label_col,
+                    )
+                    batch_prompts.append(prompt_text)
 
-        done_count += len(batch_row_ids)
-        print(f"    ...{done_count}/{total_remaining} rows done "
-              f"(batch size {len(batch_row_ids)})")
+                try:
+                    raw_outputs = llm_client.generate_batch(batch_prompts)
+                except Exception as error:  # noqa: BLE001
+                    print(f"    [ERROR] strategy={strategy} rephrasing={rephrasing_id} "
+                          f"repeat={repeat_id} batch starting at row {batch_row_ids[0]}: {error}")
+                    continue
+
+                result_rows = []
+                for row_id, true_label, raw_output in zip(
+                    batch_row_ids, batch_true_labels, raw_outputs
+                ):
+                    predicted_label = llm_client.extract_label(raw_output, valid_labels)
+                    result_rows.append({
+                        "row_id": row_id,
+                        "rephrasing_id": rephrasing_id,
+                        "repeat_id": repeat_id,
+                        "true_label": true_label,
+                        "predicted_label": predicted_label,
+                        "correct": predicted_label == true_label,
+                        "raw_output": raw_output.replace("\n", " ").strip(),
+                    })
+                append_result_rows(path, result_rows)
+
+                done_count += len(batch_row_ids)
+                print(f"    ...rephrasing {rephrasing_id} repeat {repeat_id}: "
+                      f"{done_count}/{total_remaining} rows done "
+                      f"(batch size {len(batch_row_ids)})")
 
 
 def main() -> None:
@@ -240,7 +279,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--strategies", nargs="*", default=None,
-        help="Subset of strategies to run (default: all 8).",
+        help="Subset of strategies to run (default: all 13).",
     )
     parser.add_argument(
         "--tasks", nargs="*", default=None,
@@ -248,7 +287,11 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Set once, at the start of the whole run: keeps the overall experiment
+    # reproducible end-to-end, while individual sampled repeats of the same
+    # prompt still differ from each other (the RNG advances between calls).
     random.seed(RANDOM_SEED)
+    torch.manual_seed(RANDOM_SEED)
 
     strategies = args.strategies or prompts.STRATEGIES
     tasks = args.tasks or load_unique_tasks()
@@ -257,7 +300,8 @@ def main() -> None:
     if unknown_strategies:
         sys.exit(f"Unknown strategies: {unknown_strategies}")
 
-    print(f"Running {len(strategies)} strategies x {len(tasks)} tasks"
+    print(f"Running {len(strategies)} strategies x {len(tasks)} tasks x "
+          f"{N_REPHRASINGS} rephrasings x {REPEATS_PER_REPHRASING} repeats"
           f"{' (PILOT MODE: 5 rows/task)' if args.pilot else ''}")
 
     for task_name in tasks:
