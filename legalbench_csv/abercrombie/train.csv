@@ -1,0 +1,6 @@
+legalbench_task,split,index,answer,text
+abercrombie,train,0,generic,"The mark ""Ivory"" for a product made of elephant tusks."
+abercrombie,train,1,descriptive,"The mark ""Tasty"" for bread."
+abercrombie,train,2,suggestive,"The mark ""Caress"" for body soap."
+abercrombie,train,3,arbitrary,"The mark ""Virgin"" for wireless communications."
+abercrombie,train,4,fanciful,"The mark ""Aswelly"" for a taxi service."
