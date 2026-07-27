@@ -86,14 +86,13 @@ def _load_model():
     _model = AutoModelForCausalLM.from_pretrained(
         MODEL_PATH,
         torch_dtype=torch.bfloat16,
-        device_map="auto",       # accelerate shards layers across all visible GPUs
-        attn_implementation="sdpa",  # built into recent transformers, no extra
-                                      # dependency; faster/lighter than "eager"
+        device_map="auto",
+        attn_implementation="eager",
     )
     _model.eval()
 
-    print(f"Model loaded. Device map spans: {sorted(set(_model.hf_device_map.values()))}")
-
+    devices = sorted(set(_model.hf_device_map.values()), key=str)
+    print(f"Model loaded. Device map spans: {devices}")
 
 def _wrap_chat_template(user_content: str) -> str:
     """
@@ -128,14 +127,13 @@ def generate_batch(prompts: list[str]) -> list[str]:
         max_length=4096,
     ).to(_model.device)
 
-    with torch.no_grad():
+    with torch.inference_mode():
         output_ids = _model.generate(
             **inputs,
             max_new_tokens=MAX_NEW_TOKENS,
-            do_sample=True,
-            temperature=TEMPERATURE,
-            top_p=TOP_P,
+            do_sample=False,
             pad_token_id=_tokenizer.pad_token_id,
+            eos_token_id=_tokenizer.eos_token_id,
         )
 
     # Slice off the input tokens so we only decode the newly generated text
